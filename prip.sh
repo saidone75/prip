@@ -140,6 +140,9 @@ for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk 
     command -v "$dependency" >/dev/null 2>&1 || fatal "Required command not found: $dependency"
 done
 
+# Keep -z separate because it accepts an optional retry limit.
+reader=(cdparanoia -v -B -e -z)
+
 # Atomic creation prevents reusing a destination containing previous results.
 mkdir -- "$mainproject"
 cd -- "$mainproject"
@@ -149,7 +152,9 @@ summary="$workdir/logs/summary.log"
 {
     printf 'CD rip summary\nDestination: %s\n' "$workdir"
     printf 'Started: %(%Y-%m-%dT%H:%M:%S%z)T\n' -1
-    printf 'Reader command: LC_ALL=C cdparanoia -vBze\n'
+    printf 'Reader command: LC_ALL=C'
+    printf ' %q' "${reader[@]}"
+    printf '\n'
 } > "$summary"
 info "${0##*/} started. Destination: $workdir"
 
@@ -161,7 +166,7 @@ for trial in trial-a trial-b; do
     printf '\n%s: reading started\n' "$trial" >> "$summary"
 
     # Retry indefinitely instead of skipping sectors and capture all read callbacks.
-    (cd -- "$trial" && LC_ALL=C cdparanoia -vBze) 2>&1 |
+    (cd -- "$trial" && LC_ALL=C "${reader[@]}") 2>&1 |
         tee "logs/$trial/cdparanoia.log" |
         awk -v trial="$trial" '
             /^outputting to / {
