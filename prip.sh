@@ -17,22 +17,73 @@ stage=initialization
 verified=no
 failure=
 
+summarize_read_events() {
+    awk '
+        function report(    event, count, names, i, j, name) {
+            if (track == "") return
+
+            printf "%s: %d callbacks captured\n", track, total
+            if (!total) {
+                print "  No callback data available"
+                return
+            }
+
+            count = 0
+            for (event in events) {
+                names[++count] = event
+            }
+            # Portable insertion sort: do not require GNU awk asorti().
+            for (i = 2; i <= count; i++) {
+                name = names[i]
+                j = i - 1
+                while (j >= 1 && names[j] > name) {
+                    names[j + 1] = names[j]
+                    j--
+                }
+                names[j + 1] = name
+            }
+            for (i = 1; i <= count; i++)
+                printf "  %s: %d\n", names[i], events[names[i]]
+            if (!count)
+                print "  No non-routine callbacks recorded; this alone does not verify the audio"
+        }
+
+        /^outputting to / {
+            report()
+            track = substr($0, length("outputting to ") + 1)
+            total = 0
+            for (event in events) delete events[event]
+        }
+
+        /^##: / && track != "" {
+            total++
+            if (match($0, /\[[^]]+\]/)) {
+                event = substr($0, RSTART + 1, RLENGTH - 2)
+                if (event !~ /^(read|verify|wrote|finished|overlap)$/)
+                    events[event]++
+            }
+        }
+
+        END {
+            if (track == "")
+                print "No track markers found"
+            else
+                report()
+        }
+    ' "$1"
+}
+
 write_summary() {
     local status=$? logfile
     trap - EXIT ERR
+
     if [[ -n $summary ]]; then
         {
             for logfile in "$workdir"/logs/trial-{a,b}/cdparanoia.log; do
                 [[ -f $logfile ]] || continue
                 printf '\nRead events: %s\n' "${logfile#"$workdir"/logs/}"
-                awk '
-                    /\[jitter\]/ { jitter++ }
-                    /\[skip\]/ { skips++ }
-                    /\[readerr\]/ { readerrors++ }
-                    END {
-                        printf "Jitter callbacks: %d\nSkip callbacks: %d\nRead-error callbacks: %d\n", jitter, skips, readerrors
-                    }
-                ' "$logfile"
+                summarize_read_events "$logfile" ||
+                    printf 'Could not summarize callbacks from this log.\n'
             done
             printf '\nAudio comparison and FLAC verification passed: %s\n' "$verified"
             printf 'Final stage: %s\nExit status: %s\n' "$stage" "$status"
@@ -40,8 +91,10 @@ write_summary() {
             printf 'Total elapsed seconds: %s\n' "$((SECONDS - started))"
             printf 'Finished: %(%Y-%m-%dT%H:%M:%S%z)T\n' -1
         } >> "$summary" || printf '[WARN] Could not finish summary: %s\n' "$summary" >&2
+
         printf '[INFO] Summary: %s\n' "$summary"
     fi
+
     exit "$status"
 }
 trap write_summary EXIT
@@ -83,7 +136,7 @@ done
 shift "$((OPTIND - 1))"
 [[ -n $mainproject && $# -eq 0 ]] || { usage >&2; exit 1; }
 
-for dependency in cdparanoia flac nice sha256sum cmp mkdir mv rm rmdir tee awk eject; do
+for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk eject; do
     command -v "$dependency" >/dev/null 2>&1 || fatal "Required command not found: $dependency"
 done
 
@@ -96,7 +149,7 @@ summary="$workdir/logs/summary.log"
 {
     printf 'CD rip summary\nDestination: %s\n' "$workdir"
     printf 'Started: %(%Y-%m-%dT%H:%M:%S%z)T\n' -1
-    printf 'Reader command: cdparanoia -vBze\n'
+    printf 'Reader command: LC_ALL=C cdparanoia -vBze\n'
 } > "$summary"
 info "${0##*/} started. Destination: $workdir"
 
@@ -106,21 +159,23 @@ for trial in trial-a trial-b; do
     stage="reading $trial"
     read_started=$SECONDS
     printf '\n%s: reading started\n' "$trial" >> "$summary"
-    # Retry indefinitely instead of skipping sectors; retain each read's diagnostics.
-    (cd -- "$trial"; cdparanoia -vBze) 2>&1 |
+
+    # Retry indefinitely instead of skipping sectors and capture all read callbacks.
+    (cd -- "$trial" && LC_ALL=C cdparanoia -vBze) 2>&1 |
         tee "logs/$trial/cdparanoia.log" |
         awk -v trial="$trial" '
-            /outputting to / {
-                track = $0
-                sub(/^.*outputting to /, "", track)
+            /^outputting to / {
+                track = substr($0, length("outputting to ") + 1)
                 printf "[INFO] Reading %s: %s\n", trial, track
                 fflush()
             }
         '
+
     printf '%s: read completed in %s seconds\n' "$trial" "$((SECONDS - read_started))" >> "$summary"
     stage="encoding and verifying $trial"
     files=("$trial"/*.wav)
     ((${#files[@]} > 0)) || fatal "No WAV tracks produced by $trial; files and logs retained in $workdir."
+
     : > "$trial/audio.sha256"
     for file in "${files[@]}"; do
         [[ -f $file && -s $file ]] || fatal "Invalid or empty track: $file"
@@ -128,9 +183,11 @@ for trial in trial-a trial-b; do
         stem=${name%.*}
         output="$trial/flac/$stem.flac"
         log="logs/$trial/$stem.log"
+
         debug "Encoding $file"
         nice -n 19 flac --verify --output-name="$output" -- "$file" >"$log" 2>&1
         flac --test -- "$output" >>"$log" 2>&1
+
         # Hash raw decoded samples, independent of FLAC metadata and compression.
         checksum=$(flac --decode --stdout --force-raw-format --endian=little --sign=signed -- "$output" 2>>"$log" | sha256sum)
         checksum=${checksum%% *}
@@ -141,9 +198,17 @@ done
 
 # Manifests include every track name and its audio checksum, in glob order.
 stage='comparing audio'
-if ! cmp -s -- trial-a/audio.sha256 trial-b/audio.sha256; then
-    fatal "Track lists or decoded audio differ; all files and logs retained in $workdir."
+printf '\nDecoded audio checksums (trial-a vs trial-b)\n' >> "$summary"
+if diff -u -- trial-a/audio.sha256 trial-b/audio.sha256 >> "$summary" 2>&1; then
+    printf 'All checksums match.\n' >> "$summary"
+else
+    comparison_status=$?
+    if ((comparison_status == 1)); then
+        fatal "Track lists or decoded audio differ; all files and logs retained in $workdir."
+    fi
+    fatal "Could not compare audio manifests (diff exit $comparison_status); all files and logs retained in $workdir."
 fi
+
 info 'All tracks match and FLAC integrity checks passed.'
 verified=yes
 stage='publishing and cleaning up'
@@ -160,11 +225,13 @@ for pregap in flac/track00.cdda.flac flac/track00.flac \
         printf 'Discarded pregap file: %s\n' "$pregap" >> "$summary"
     fi
 done
+
 rm -- trial-a/*.wav trial-b/*.wav trial-b/flac/*.flac
 rmdir -- trial-b/flac trial-a trial-b
 output_files=(flac/*.flac)
 printf 'Final FLAC tracks: %s\n' "${#output_files[@]}" >> "$summary"
 info "${0##*/} done. FLAC files: $workdir/flac"
+
 info 'Ejecting CD.'
 stage='ejecting CD'
 eject
