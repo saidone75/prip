@@ -19,11 +19,11 @@ I originally created these scripts around the early 2000s but I still use them t
 # Rip into a new directory; unreadable sectors are retried indefinitely.
 bash prip.sh -m "/music/Artist/2026 - Album"
 
-# After the normal rip above, run only trial-c (-Z) and compare a-b, a-c and b-c.
-bash prip.sh -m "/music/Artist/2026 - Album" -c
+# After the normal rip above, run the next unused trial (c through z) with -Z and compare it with a and b.
+bash prip.sh -m "/music/Artist/2026 - Album" -r
 
-# Request 4x read speed (also available with -c; drive support varies).
-bash prip.sh -m "/music/Artist/2026 - Album" -c -s 4
+# Request 4x read speed (also available with -r; drive support varies).
+bash prip.sh -m "/music/Artist/2026 - Album" -r -s 4
 
 # Create MP3 and Ogg Vorbis copies (defaults: MP3 V0, Vorbis quality 6).
 MP3=1 OGG=1 bash norm.sh -f "/music/Artist/2026 - Album"

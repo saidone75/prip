@@ -119,25 +119,25 @@ trap 'on_error "$LINENO"' ERR
 trap 'fatal "Interrupted; available files and logs are retained in ${workdir:-the current directory}."' INT TERM HUP
 
 usage() {
-    printf 'Usage: %s -m destination_directory [-c] [-s speed]\n' "${0##*/}"
+    printf 'Usage: %s -m destination_directory [-r] [-s speed]\n' "${0##*/}"
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
-    printf 'With -c, read only trial-c using -Z in an existing rip directory.\n'
+    printf 'With -r, read the first unused trial (c through z) using -Z in an existing rip directory.\n'
     printf 'Require both previous manifests, in logs/trial-{a,b}/ or trial-{a,b}/.\n'
-    printf 'Compare a-b, a-c and b-c; preserve the previous FLAC output and logs.\n'
+    printf 'Compare a-b and the new read against both a and b; preserve the previous FLAC output and logs.\n'
     printf 'Use -s 4 to request 4x speed (any positive integer; actual support depends on the drive).\n'
     printf 'Without -s, use the default cdparanoia read speed. Applies to all reads in this invocation.\n'
     printf 'Discard track00 (the first-track pregap) after successful verification.\n'
-    printf 'Without -c the destination must be new. Logs are kept under destination/logs.\n'
-    printf 'Summary: logs/summary.log; with -c: logs/summary-trial-c.log.\n'
+    printf 'Without -r the destination must be new. Logs are kept under destination/logs.\n'
+    printf 'Summary: logs/summary.log; with -r: logs/summary-trial-<letter>.log.\n'
 }
 
 mainproject=
-third_read=0
+extra_read=0
 read_speed=
-while getopts ':m:s:ch' opt; do
+while getopts ':m:s:rh' opt; do
     case $opt in
         m) mainproject=$OPTARG ;;
-        c) third_read=1 ;;
+        r) extra_read=1 ;;
         s) read_speed=$OPTARG ;;
         h) usage; exit 0 ;;
         :) fatal "Option -$OPTARG requires an argument." ;;
@@ -147,7 +147,6 @@ done
 shift "$((OPTIND - 1))"
 [[ -n $mainproject && $# -eq 0 ]] || { usage >&2; exit 1; }
 [[ -z $read_speed || $read_speed =~ ^[1-9][0-9]*$ ]] || fatal 'Read speed must be a positive integer, e.g. -s 4.'
-if [[ $third_read == 1 ]]; then trials=(trial-c); fi
 
 for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk eject; do
     command -v "$dependency" >/dev/null 2>&1 || fatal "Required command not found: $dependency"
@@ -171,9 +170,9 @@ manifest_b=trial-b/audio.sha256
 reader_options=(cdparanoia -v -B -e)
 [[ -z $read_speed ]] || reader_options+=(-S "$read_speed")
 reader=("${reader_options[@]}" -z)
-if [[ $third_read == 1 ]]; then reader=("${reader_options[@]}" -Z); fi
+if [[ $extra_read == 1 ]]; then reader=("${reader_options[@]}" -Z); fi
 
-if [[ $third_read == 1 ]]; then
+if [[ $extra_read == 1 ]]; then
     [[ -d $mainproject ]] || fatal "Previous rip directory not found: $mainproject"
 else
     # Atomic creation prevents reusing a destination containing previous results.
@@ -181,12 +180,22 @@ else
 fi
 cd -- "$mainproject"
 workdir=$PWD
-if [[ $third_read == 1 ]]; then
+if [[ $extra_read == 1 ]]; then
     manifest_a=$(previous_manifest trial-a) || fatal 'Missing or empty manifest for trial-a (checked logs/trial-a and trial-a).'
     manifest_b=$(previous_manifest trial-b) || fatal 'Missing or empty manifest for trial-b (checked logs/trial-b and trial-b).'
-    [[ ! -e trial-c && ! -L trial-c && ! -e logs/trial-c && ! -L logs/trial-c ]] || fatal 'trial-c already exists; previous files are retained.'
+    extra_trial=
+    for letter in {c..z}; do
+        candidate=trial-$letter
+        for path in "$candidate" "logs/$candidate" "logs/summary-$candidate.log"; do
+            if [[ -e $path || -L $path ]]; then continue 2; fi
+        done
+        extra_trial=$candidate
+        break
+    done
+    [[ -n $extra_trial ]] || fatal 'No unused trial name from trial-c through trial-z.'
+    trials=("$extra_trial")
     mkdir -p -- logs
-    summary="$workdir/logs/summary-trial-c.log"
+    summary="$workdir/logs/summary-$extra_trial.log"
 else
     mkdir -- logs
     summary="$workdir/logs/summary.log"
@@ -202,8 +211,6 @@ fi
 info "${0##*/} started. Destination: $workdir"
 
 for trial in "${trials[@]}"; do
-    reader=("${reader_options[@]}" -z)
-    if [[ $trial == trial-c ]]; then reader=("${reader_options[@]}" -Z); fi
     mkdir -- "$trial" "$trial/flac" "logs/$trial"
     info "Reading CD: $trial"
     stage="reading $trial"
@@ -215,7 +222,7 @@ for trial in "${trials[@]}"; do
         printf '\n'
     } >> "$summary"
 
-    # The first two reads retry indefinitely; optional trial-c disables paranoia.
+    # The first two reads retry indefinitely; additional reads disable paranoia.
     (cd -- "$trial" && LC_ALL=C "${reader[@]}") 2>&1 |
         tee "logs/$trial/cdparanoia.log" |
         awk -v trial="$trial" '
@@ -254,14 +261,14 @@ done
 # Manifests include every track name and its audio checksum, in glob order.
 stage='comparing audio'
 pairs=('trial-a trial-b')
-if [[ $third_read == 1 ]]; then
-    pairs+=('trial-a trial-c' 'trial-b trial-c')
+if [[ $extra_read == 1 ]]; then
+    pairs+=("trial-a $extra_trial" "trial-b $extra_trial")
 fi
 comparison_failure=
 for pair in "${pairs[@]}"; do
     read -r left right <<< "$pair"
     case $left in trial-a) left_manifest=$manifest_a ;; trial-b) left_manifest=$manifest_b ;; esac
-    case $right in trial-b) right_manifest=$manifest_b ;; trial-c) right_manifest=trial-c/audio.sha256 ;; esac
+    case $right in trial-b) right_manifest=$manifest_b ;; *) right_manifest=$right/audio.sha256 ;; esac
     printf '\nDecoded audio checksums (%s vs %s)\n' "$left" "$right" >> "$summary"
     if diff -u -- "$left_manifest" "$right_manifest" >> "$summary" 2>&1; then
         printf 'All checksums match.\n' >> "$summary"
@@ -283,7 +290,7 @@ stage='publishing and cleaning up'
 
 # Publish the verified output before deleting any set of source WAVs.
 pregap_files=()
-if [[ $third_read == 0 ]]; then
+if [[ $extra_read == 0 ]]; then
     mv -- trial-a/flac ./flac
     pregap_files+=(flac/track00.cdda.flac flac/track00.flac)
 fi
