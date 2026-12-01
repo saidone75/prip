@@ -121,8 +121,8 @@ trap 'fatal "Interrupted; available files and logs are retained in ${workdir:-th
 usage() {
     printf 'Usage: %s -m destination_directory [-c] [-s speed]\n' "${0##*/}"
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
-    printf 'With -c, read only trial-c using -Z in an existing completed rip directory.\n'
-    printf 'Require previous logs/trial-a/audio.sha256 and logs/trial-b/audio.sha256.\n'
+    printf 'With -c, read only trial-c using -Z in an existing rip directory.\n'
+    printf 'Require both previous manifests, in logs/trial-{a,b}/ or trial-{a,b}/.\n'
     printf 'Compare a-b, a-c and b-c; preserve the previous FLAC output and logs.\n'
     printf 'Use -s 4 to request 4x speed (any positive integer; actual support depends on the drive).\n'
     printf 'Without -s, use the default cdparanoia read speed. Applies to all reads in this invocation.\n'
@@ -153,6 +153,20 @@ for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk 
     command -v "$dependency" >/dev/null 2>&1 || fatal "Required command not found: $dependency"
 done
 
+previous_manifest() {
+    local trial=$1 path
+    for path in "logs/$trial/audio.sha256" "$trial/audio.sha256"; do
+        if [[ -f $path && -s $path && -r $path ]]; then
+            printf '%s\n' "$path"
+            return
+        fi
+    done
+    return 1
+}
+
+manifest_a=trial-a/audio.sha256
+manifest_b=trial-b/audio.sha256
+
 # Keep -z separate because it accepts an optional retry limit.
 reader_options=(cdparanoia -v -B -e)
 [[ -z $read_speed ]] || reader_options+=(-S "$read_speed")
@@ -168,11 +182,10 @@ fi
 cd -- "$mainproject"
 workdir=$PWD
 if [[ $third_read == 1 ]]; then
-    for previous in trial-a trial-b; do
-        [[ -s logs/$previous/audio.sha256 ]] || fatal "Missing previous manifest: logs/$previous/audio.sha256"
-    done
-    [[ -d flac ]] || fatal 'Missing verified FLAC output directory: flac'
+    manifest_a=$(previous_manifest trial-a) || fatal 'Missing or empty manifest for trial-a (checked logs/trial-a and trial-a).'
+    manifest_b=$(previous_manifest trial-b) || fatal 'Missing or empty manifest for trial-b (checked logs/trial-b and trial-b).'
     [[ ! -e trial-c && ! -L trial-c && ! -e logs/trial-c && ! -L logs/trial-c ]] || fatal 'trial-c already exists; previous files are retained.'
+    mkdir -p -- logs
     summary="$workdir/logs/summary-trial-c.log"
 else
     mkdir -- logs
@@ -240,12 +253,8 @@ done
 
 # Manifests include every track name and its audio checksum, in glob order.
 stage='comparing audio'
-manifest_a=trial-a/audio.sha256
-manifest_b=trial-b/audio.sha256
 pairs=('trial-a trial-b')
 if [[ $third_read == 1 ]]; then
-    manifest_a=logs/trial-a/audio.sha256
-    manifest_b=logs/trial-b/audio.sha256
     pairs+=('trial-a trial-c' 'trial-b trial-c')
 fi
 comparison_failure=
