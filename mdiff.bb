@@ -13,9 +13,9 @@
         '[java.util Arrays])
 
 (defn usage []
-  (println "Usage: mdiff.bb [-f RIP_DIRECTORY] > confronto.tsv")
+  (println "Usage: mdiff.bb [-f RIP_DIRECTORY] [--full]")
   (println "Compare WAV or FLAC audio still available in trial-a through trial-z.")
-  (println "Report differing 16-bit samples by time and channel, and suggest a take."))
+  (println "Summarize differences by time range. Use --full for per-sample TSV details."))
 
 (defn tracks [root]
   (reduce
@@ -43,15 +43,26 @@
   (proc/shell "ffmpeg" "-nostdin" "-v" "error" "-y" "-i" (str file)
               "-map" "0:a:0" "-c:a" "pcm_s16le" "-f" "s16le" (str pcm)))
 
-(defn compare-samples [paths]
+(defn timestamp [seconds]
+  (format "%02d:%02d:%02d" (quot seconds 3600) (mod (quot seconds 60) 60) (mod seconds 60)))
+
+(defn add-range [ranges second spread]
+  (if-let [[start end samples peak] (peek ranges)]
+    (if (<= second (inc end))
+      (conj (pop ranges) [start second (inc samples) (max peak spread)])
+      (conj ranges [second second 1 spread]))
+    [[second second 1 spread]]))
+
+(defn compare-samples [paths full]
   (let [streams (mapv #(io/input-stream (str %)) paths)
-        votes (long-array (count paths))]
+        votes (long-array (count paths))
+        ranges (volatile! [])]
     (try
       (loop [offset 0 different 0 undecided 0 peak 0]
         (let [blocks (mapv #(.readNBytes % 65536) streams)
               n (alength (first blocks))]
           (if (zero? n)
-            {:different different :undecided undecided :peak peak :votes (vec votes)}
+            {:different different :undecided undecided :peak peak :votes (vec votes) :ranges @ranges}
             (if (every? #(Arrays/equals (first blocks) %) (rest blocks))
               (recur (+ offset n) different undecided peak)
               (let [buffers (mapv #(.order (ByteBuffer/wrap %) ByteOrder/LITTLE_ENDIAN) blocks)
@@ -69,17 +80,19 @@
                                (doseq [[idx level] (map-indexed vector levels)
                                        :when (not= level majority)]
                                  (aset-long votes idx (inc (aget votes idx)))))
-                             (printf "%.6f\t%s\t%s\t%d\t%s%n"
-                                     (/ (quot sample 2) 44100.0)
-                                     (if (even? sample) "L" "R")
-                                     (str/join "\t" levels) spread (or majority "-"))
+                             (if full
+                               (printf "%.6f\t%s\t%s\t%d\t%s%n"
+                                       (/ (quot sample 2) 44100.0)
+                                       (if (even? sample) "L" "R")
+                                       (str/join "\t" levels) spread (or majority "-"))
+                               (vswap! ranges add-range (quot sample 88200) spread))
                              [(inc different) (if (nil? majority) (inc undecided) undecided)
                               (max peak spread)]))))
                      [different undecided peak] (range (quot n 2)))]
                 (recur (+ offset n) different undecided peak))))))
       (finally (doseq [stream streams] (.close stream))))))
 
-(defn check-track [tmp track copies]
+(defn check-track [tmp track copies full]
   (let [trials (sort (keys copies))]
     (println "\n# Track" track)
     (if (< (count trials) 2)
@@ -105,10 +118,17 @@
             (do
               (if (apply = sizes)
                 (do
-                  (println (str/join "\t" (concat ["seconds" "channel"] trials ["level_spread" "majority"])))
-                  (let [{:keys [different undecided peak votes]} (compare-samples paths)]
+                  (when full
+                    (println (str/join "\t" (concat ["seconds" "channel"] trials ["level_spread" "majority"]))))
+                  (let [{:keys [different undecided peak votes ranges]} (compare-samples paths full)]
                     (println "# Differing samples:" different "| No sample majority:" undecided
                              "| Maximum level spread:" peak)
+                    (doseq [[start end samples max-spread] ranges]
+                      (printf "# %d differing samples in %s (max PCM level spread: %d)%n"
+                              samples
+                              (if (= start end) (timestamp start)
+                                (str (timestamp start) "–" (timestamp end)))
+                              max-spread))
                     (doseq [[trial outliers] (map vector trials votes)]
                       (println "#" trial "samples disagreeing with majority:" outliers))))
                 (println "# Different PCM lengths in stereo frames:"
@@ -120,7 +140,8 @@
               :different)))))))
 
 (try
-  (let [args (vec *command-line-args*)]
+  (let [full (boolean (some #{"--full"} *command-line-args*))
+        args (vec (remove #{"--full"} *command-line-args*))]
     (cond
       (#{["-h"] ["--help"]} args) (usage)
       (or (empty? args) (and (= 2 (count args)) (= "-f" (first args))))
@@ -133,7 +154,7 @@
             (throw (ex-info "No trial audio found. Archived checksums cannot locate differences." {})))
           (let [unchecked (fs/with-temp-dir [tmp {}]
             (let [results (mapv (fn [[track copies]]
-                                  (try [track (check-track tmp track copies)]
+                                  (try [track (check-track tmp track copies full)]
                                        (catch Exception e
                                          (println "# Error:" track (ex-message e))
                                          [track :unchecked])))
