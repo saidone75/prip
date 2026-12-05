@@ -12,6 +12,8 @@ I originally created these scripts around the early 2000s but I still use them t
 | `cpmd.sh`    | Copy FLAC tags and cover art without re-encoding.          |
 | `msync.bb`   | Sync FLAC/MP3 files, preserving artist/album folders.      |
 | `verify.bb`  | Verify FLAC audio checksums.                               |
+| `rip-track.bb` | Repeat a single CD track extraction and recommend a WAV when the reads agree. |
+| `mdiff.bb` | Compare trial audio sample by sample and inspect cdparanoia callbacks. |
 
 ## Examples
 
@@ -44,6 +46,16 @@ bash cpmd.sh -s "/original/flac" -d "/destination/flac" -n
 # Verify ripped audio against saved checksums.
 ./verify.bb -f "/music"
 
+# Re-read CD track 9 into a new directory.
+./rip-track.bb 9 -r 20
+
+# Summarize audio differences across trial-a through trial-z.
+./mdiff.bb -f "/music/Artist/2026 - Album"
+
+# Write the full per-sample report or show only track 09 callbacks grouped by trial.
+./mdiff.bb -f "/music/Artist/2026 - Album" --full > comparison.tsv
+./mdiff.bb -f "/music/Artist/2026 - Album" --callbacks track09
+
 ```
 
 `msync.bb` requires an album list and automatically reads [msync.albums](msync.albums)
@@ -75,11 +87,21 @@ source counterpart, including tracks from removed albums, and prunes their empty
 parent directories. Other formats and non-audio files are retained. Deletions run
 only after all transfers succeed. Use `-n` to preview without changing anything.
 
+`rip-track.bb` stops when its first two successful reads match or when at least
+75% of four or more successful reads have the same audio checksum. It keeps
+each WAV and its log in a new directory such as `track9-retry`. Use `-r` to set
+the maximum number of attempts (default: 12).
+
+`mdiff.bb` needs the trial WAV or FLAC files for sample comparisons. The
+`--callbacks` mode reads only the saved cdparanoia logs.
+
 ## Requirements
 
 Bash, standard Linux command-line tools, `cdparanoia`, `flac`/`metaflac`,
 `eject`, `lame`, `oggenc`, ImageMagick, VLC (`cvlc`), and rsync 3.2.3 or later.
-Babashka (`bb`) is required for `msync.bb` and `verify.bb`.
+Babashka (`bb`) is required for `msync.bb`, `verify.bb`, `rip-track.bb`, and `mdiff.bb`.
+`rip-track.bb` also uses `cdparanoia` and `ffmpeg`. Audio comparisons in
+`mdiff.bb` use `ffmpeg`, `ffprobe`, and `sha256sum`.
 
 ## License
 

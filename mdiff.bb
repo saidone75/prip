@@ -14,8 +14,62 @@
 
 (defn usage []
   (println "Usage: mdiff.bb [-f RIP_DIRECTORY] [--full]")
+  (println "       mdiff.bb [-f RIP_DIRECTORY] --callbacks track09")
   (println "Compare WAV or FLAC audio still available in trial-a through trial-z.")
-  (println "Summarize differences by time range. Use --full for per-sample TSV details."))
+  (println "Summarize differences by time range and show non-routine cdparanoia callback counts.")
+  (println "Use --full for per-sample TSV details and raw callback lines."))
+
+(def trial-names (mapv #(str "trial-" (char %)) (range 97 123)))
+
+(defn track-stem [name]
+  (str/replace name #"(?i)(\.cdda)?\.(wav|flac)$" ""))
+
+(defn read-events [log]
+  (with-open [reader (io/reader (str log))]
+    (:tracks
+     (reduce (fn [{:keys [track] :as state} line]
+               (cond
+                 (str/starts-with? line "outputting to ")
+                 (let [name (track-stem (str/trim (subs line (count "outputting to "))))]
+                   (-> state
+                       (assoc :track name)
+                       (update :tracks #(if (contains? % name) % (assoc % name {})))))
+
+                 (and track (str/starts-with? line "##: "))
+                 (let [event (second (re-find #"\[([^]]+)\]" line))
+                       state (update-in state [:tracks track :callbacks] (fnil inc 0))]
+                   (if (#{"read" "verify" "wrote" "finished" "overlap"} event)
+                     state
+                     (update-in state [:tracks track :events] (fnil conj []) [(or event "unknown") line])))
+
+                 :else state))
+             {:tracks {}} (line-seq reader)))))
+
+(defn trial-logs [root]
+  (into (sorted-map)
+        (for [trial trial-names
+              :let [dir (fs/path root "logs" trial)
+                    log (fs/path dir "cdparanoia.log")]
+              :when (or (fs/exists? dir) (fs/exists? (fs/path root trial)))]
+          [trial (cond
+                   (not (fs/regular-file? log)) {:message "Log unavailable"}
+                   :else (try {:tracks (read-events log)}
+                              (catch Exception e {:message (str "Cannot read log: " (ex-message e))})))])))
+
+(defn report-events [logs track full]
+  (println "# cdparanoia callbacks:" track)
+  (doseq [[trial {:keys [tracks message]}] logs
+          :let [{:keys [callbacks events] :as entry} (get tracks track)]]
+    (println "#" trial "-"
+             (cond message message
+                   (nil? entry) "Track not found in log"
+                   (nil? callbacks) "No callbacks recorded"
+                   (empty? events) "No non-routine callbacks recorded"
+                   :else (str/join ", " (for [[event n] (sort (frequencies (map first events)))]
+                                          (str event ": " n)))))
+    (when full
+      (doseq [[_ line] events]
+        (println "#" line)))))
 
 (defn tracks [root]
   (reduce
@@ -26,11 +80,10 @@
                    (fs/glob (fs/path dir "flac") "*.flac"))]
        ;; Prefer the original WAV when both representations exist.
        (reduce (fn [m file]
-                 (let [name (str/replace (str (fs/file-name file))
-                                         #"(?i)(\.cdda)?\.(wav|flac)$" "")]
+                 (let [name (track-stem (str (fs/file-name file)))]
                    (if (get-in m [name trial]) m (assoc-in m [name trial] file))))
                result (concat wavs flacs))))
-   (sorted-map) (map #(str "trial-" (char %)) (range 97 123))))
+   (sorted-map) trial-names))
 
 (defn decode! [file pcm]
   (let [format (-> (proc/shell {:out :string} "ffprobe" "-v" "error"
@@ -139,22 +192,44 @@
                 (println "# No reliable recommendation: no strict majority of identical takes."))
               :different)))))))
 
+(defn callbacks-only [args]
+  (let [index (.indexOf args "--callbacks")
+        track (get args (inc index))
+        directory-args (vec (concat (subvec args 0 index) (drop (+ index 2) args)))]
+    (when-not (and track (not (str/starts-with? track "-"))
+                   (or (empty? directory-args)
+                       (and (= 2 (count directory-args)) (= "-f" (first directory-args)))))
+      (throw (ex-info "Use --callbacks TRACK with an optional -f RIP_DIRECTORY." {})))
+    (let [root (fs/absolutize (get directory-args 1 "."))]
+      (when-not (fs/directory? root)
+        (throw (ex-info "Rip directory does not exist." {})))
+      (doseq [[trial {:keys [tracks]}] (trial-logs root)
+              :let [events (get-in tracks [(track-stem track) :events])]
+              :when (seq events)]
+        (printf "\n=== %s ===%n" trial)
+        (doseq [[_ line] events]
+          (println line))))))
+
 (try
   (let [full (boolean (some #{"--full"} *command-line-args*))
         args (vec (remove #{"--full"} *command-line-args*))]
     (cond
       (#{["-h"] ["--help"]} args) (usage)
+      (some #{"--callbacks"} args) (callbacks-only args)
       (or (empty? args) (and (= 2 (count args)) (= "-f" (first args))))
       (let [root (fs/absolutize (get args 1 "."))]
         (when-not (fs/directory? root) (throw (ex-info "Rip directory does not exist." {})))
         (doseq [tool ["ffmpeg" "ffprobe" "sha256sum"]]
           (when-not (fs/which tool) (throw (ex-info (str "Missing command: " tool) {}))))
-        (let [found (tracks root)]
+        (let [found (tracks root)
+              logs (delay (trial-logs root))]
           (when (empty? found)
             (throw (ex-info "No trial audio found. Archived checksums cannot locate differences." {})))
           (let [unchecked (fs/with-temp-dir [tmp {}]
             (let [results (mapv (fn [[track copies]]
-                                  (try [track (check-track tmp track copies full)]
+                                  (try (let [result (check-track tmp track copies full)]
+                                         (when (= :different result) (report-events @logs track full))
+                                         [track result])
                                        (catch Exception e
                                          (println "# Error:" track (ex-message e))
                                          [track :unchecked])))
