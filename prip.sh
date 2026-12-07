@@ -119,9 +119,10 @@ trap 'on_error "$LINENO"' ERR
 trap 'fatal "Interrupted; available files and logs are retained in ${workdir:-the current directory}."' INT TERM HUP
 
 usage() {
-    printf 'Usage: %s -m destination_directory [-r] [-s speed]\n' "${0##*/}"
+    printf 'Usage: %s -m destination_directory [-r [-z]] [-s speed]\n' "${0##*/}"
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
     printf 'With -r, read the first unused trial (c through z) using -Z in an existing rip directory.\n'
+    printf 'Add -z to -r to keep paranoia correction and retry indefinitely.\n'
     printf 'Require both previous manifests, in logs/trial-{a,b}/ or trial-{a,b}/.\n'
     printf 'Compare a-b and the new read against both a and b; preserve the previous FLAC output and logs.\n'
     printf 'Use -s 4 to request 4x speed (any positive integer; actual support depends on the drive).\n'
@@ -133,11 +134,13 @@ usage() {
 
 mainproject=
 extra_read=0
+keep_correction=0
 read_speed=
-while getopts ':m:s:rh' opt; do
+while getopts ':m:s:rzh' opt; do
     case $opt in
         m) mainproject=$OPTARG ;;
         r) extra_read=1 ;;
+        z) keep_correction=1 ;;
         s) read_speed=$OPTARG ;;
         h) usage; exit 0 ;;
         :) fatal "Option -$OPTARG requires an argument." ;;
@@ -146,6 +149,7 @@ while getopts ':m:s:rh' opt; do
 done
 shift "$((OPTIND - 1))"
 [[ -n $mainproject && $# -eq 0 ]] || { usage >&2; exit 1; }
+[[ $keep_correction == 0 || $extra_read == 1 ]] || fatal '-z requires -r.'
 [[ -z $read_speed || $read_speed =~ ^[1-9][0-9]*$ ]] || fatal 'Read speed must be a positive integer, e.g. -s 4.'
 
 for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk eject; do
@@ -170,7 +174,9 @@ manifest_b=trial-b/audio.sha256
 reader_options=(cdparanoia -v -B -e)
 [[ -z $read_speed ]] || reader_options+=(-S "$read_speed")
 reader=("${reader_options[@]}" -z)
-if [[ $extra_read == 1 ]]; then reader=("${reader_options[@]}" -Z); fi
+if [[ $extra_read == 1 && $keep_correction == 0 ]]; then
+    reader=("${reader_options[@]}" -Z)
+fi
 
 if [[ $extra_read == 1 ]]; then
     [[ -d $mainproject ]] || fatal "Previous rip directory not found: $mainproject"
@@ -222,7 +228,7 @@ for trial in "${trials[@]}"; do
         printf '\n'
     } >> "$summary"
 
-    # The first two reads retry indefinitely; additional reads disable paranoia.
+    # Additional reads disable paranoia unless -z was requested.
     (cd -- "$trial" && LC_ALL=C "${reader[@]}") 2>&1 |
         tee "logs/$trial/cdparanoia.log" |
         awk -v trial="$trial" '
