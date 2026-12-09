@@ -10,15 +10,17 @@
          '[clojure.string :as str])
 
 (defn usage []
-  (println "Usage: rip-track.bb TRACK [-r MAX_ATTEMPTS]")
+  (println "Usage: rip-track.bb TRACK [-r MAX_ATTEMPTS] [-s SPEED]")
   (println "Stop after two identical initial reads or >=75% agreement among at least four successful reads.")
+  (println "Use -s to request a positive read speed, e.g. -s 4. Omit it for cdparanoia's default.")
   (println "Default maximum: 12 attempts. Write attempts and logs to a new track<TRACK>-retry directory."))
 
-(defn read-track! [track dir]
+(defn read-track! [track dir speed]
   (let [wav (fs/path dir "track.wav")
-        result (proc/shell {:out :string :err :out :continue true
+        reader (cond-> ["cdparanoia" "-v" "-X"] speed (conj "-S" (str speed)))
+        result (apply proc/shell {:out :string :err :out :continue true
                             :extra-env {"LC_ALL" "C"}}
-                           "cdparanoia" "-v" "-X" track (str wav))]
+                           (conj reader track (str wav)))]
     (spit (str (fs/path dir "cdparanoia.log")) (:out result))
     (when-not (zero? (:exit result))
       (throw (ex-info (str "cdparanoia exited with " (:exit result)) {})))
@@ -31,7 +33,7 @@
       (spit (str (fs/path dir "audio.sha256")) (str hash "\n"))
       {:hash hash :wav wav})))
 
-(defn run! [track root limit]
+(defn run! [track root limit speed]
   (fs/create-dir root)
   (loop [attempt 1 successful 0 groups {}]
     (if (> attempt limit)
@@ -40,7 +42,7 @@
       (let [dir (fs/create-dir (fs/path root (format "attempt-%02d" attempt)))
             _ (println "Reading track" track "| attempt" attempt "of" limit)
             _ (flush)
-            result (try (read-track! track dir)
+            result (try (read-track! track dir speed)
                         (catch Exception e
                           (binding [*out* *err*]
                             (println "Attempt failed:" (ex-message e)))
@@ -57,19 +59,31 @@
               0)
           (recur (inc attempt) successful groups))))))
 
+(defn options [args]
+  (loop [[flag value & remaining :as args] args options {}]
+    (if (empty? args)
+      options
+      (let [minimum (case flag "-r" 2 "-s" 1 nil)
+            number (some-> value parse-long)]
+        (when-not (and minimum number (>= number minimum)
+                       (not (contains? options flag)))
+          (throw (ex-info "Use -r with at least two attempts and -s with a positive integer speed. Specify each option once." {})))
+        (recur remaining (assoc options flag number))))))
+
 (try
-  (let [[track option max-attempts :as args] *command-line-args*]
+  (let [[track & args] *command-line-args*]
     (if (#{"-h" "--help"} track)
       (usage)
-      (let [limit (parse-long (or max-attempts "12"))]
-        (when-not (and (or (= 1 (count args)) (and (= 3 (count args)) (= "-r" option))) (re-matches #"[1-9][0-9]*" (or track ""))
-                       limit (>= limit 2))
+      (let [opts (options args)
+            limit (get opts "-r" 12)
+            speed (get opts "-s")]
+        (when-not (re-matches #"[1-9][0-9]*" (or track ""))
           (usage)
-          (throw (ex-info "Expected a positive track number and at least two attempts." {})))
+          (throw (ex-info "Expected a positive track number." {})))
         (doseq [tool ["cdparanoia" "ffmpeg"]]
           (when-not (fs/which tool)
             (throw (ex-info (str "Required command not found: " tool) {}))))
-        (let [status (run! track (fs/absolutize (str "track" track "-retry")) limit)]
+        (let [status (run! track (fs/absolutize (str "track" track "-retry")) limit speed)]
           (flush)
           (System/exit status)))))
   (catch Exception e

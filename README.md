@@ -47,7 +47,7 @@ bash cpmd.sh -s "/original/flac" -d "/destination/flac" -n
 ./verify.bb -f "/music"
 
 # Re-read CD track 9 into a new directory.
-./rip-track.bb 9 -r 20
+./rip-track.bb 9 -r 20 -s 4
 
 # Summarize audio differences across trial-a through trial-z.
 ./mdiff.bb -f "/music/Artist/2026 - Album"
@@ -90,7 +90,8 @@ only after all transfers succeed. Use `-n` to preview without changing anything.
 `rip-track.bb` stops when its first two successful reads match or when at least
 75% of four or more successful reads have the same audio checksum. It keeps
 each WAV and its log in a new directory such as `track9-retry`. Use `-r` to set
-the maximum number of attempts (default: 12).
+the maximum number of attempts (default: 12). Use `-s` to request a read speed.
+Omit it to use the default cdparanoia speed.
 
 `mdiff.bb` needs the trial WAV or FLAC files for sample comparisons. The
 `--callbacks` mode reads only the saved cdparanoia logs.
