@@ -247,6 +247,9 @@ for trial in "${trials[@]}"; do
     } >> "$summary"
 
     # Additional reads disable paranoia unless -z was requested.
+    printf '[INFO] Command: LC_ALL=C'
+    printf ' %q' "${reader[@]}"
+    printf '\n'
     (cd -- "$trial" && LC_ALL=C "${reader[@]}") 2>&1 |
         tee "logs/$trial/cdparanoia.log" |
         awk -v trial="$trial" '
