@@ -119,10 +119,12 @@ trap 'on_error "$LINENO"' ERR
 trap 'fatal "Interrupted; available files and logs are retained in ${workdir:-the current directory}."' INT TERM HUP
 
 usage() {
-    printf 'Usage: %s -m destination_directory [-r [-z]] [-s speed]\n' "${0##*/}"
+    printf 'Usage: %s -m destination_directory [-r [-z]] [-s speed] [-n retries]\n' "${0##*/}"
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
     printf 'With -r, read the first unused trial (c through z) using -Z in an existing rip directory.\n'
     printf 'Add -z to -r to keep paranoia correction and retry indefinitely.\n'
+    printf 'Use -n N to allow skips after N retries without progress in corrected reads.\n'
+    printf 'Without -n, corrected reads retry indefinitely. With -r, -n requires -z.\n'
     printf 'Require both previous manifests, in logs/trial-{a,b}/ or trial-{a,b}/.\n'
     printf 'Compare a-b and the new read against both a and b; preserve the previous FLAC output and logs.\n'
     printf 'Use -s 4 to request 4x speed (any positive integer; actual support depends on the drive).\n'
@@ -136,12 +138,17 @@ mainproject=
 extra_read=0
 keep_correction=0
 read_speed=
-while getopts ':m:s:rzh' opt; do
+retry_limit=
+while getopts ':m:s:n:rzh' opt; do
     case $opt in
         m) mainproject=$OPTARG ;;
         r) extra_read=1 ;;
         z) keep_correction=1 ;;
         s) read_speed=$OPTARG ;;
+        n)
+            [[ $OPTARG =~ ^[1-9][0-9]*$ ]] || fatal 'Retry limit must be a positive integer.'
+            retry_limit=$OPTARG
+            ;;
         h) usage; exit 0 ;;
         :) fatal "Option -$OPTARG requires an argument." ;;
         \?) usage >&2; fatal "Unknown option: -$OPTARG" ;;
@@ -150,6 +157,7 @@ done
 shift "$((OPTIND - 1))"
 [[ -n $mainproject && $# -eq 0 ]] || { usage >&2; exit 1; }
 [[ $keep_correction == 0 || $extra_read == 1 ]] || fatal '-z requires -r.'
+[[ -z $retry_limit || $extra_read == 0 || $keep_correction == 1 ]] || fatal '-n with -r requires -z.'
 [[ -z $read_speed || $read_speed =~ ^[1-9][0-9]*$ ]] || fatal 'Read speed must be a positive integer, e.g. -s 4.'
 
 for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk eject; do
@@ -174,6 +182,9 @@ manifest_b=trial-b/audio.sha256
 reader_options=(cdparanoia -v -B -e)
 [[ -z $read_speed ]] || reader_options+=(-S "$read_speed")
 reader=("${reader_options[@]}" -z)
+if [[ -n $retry_limit ]]; then
+    reader=("${reader_options[@]}" "--never-skip=$retry_limit")
+fi
 if [[ $extra_read == 1 && $keep_correction == 0 ]]; then
     reader=("${reader_options[@]}" -Z)
 fi
