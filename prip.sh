@@ -123,7 +123,7 @@ usage() {
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
     printf 'With -r, read the first unused trial (c through z) using -Z in an existing rip directory.\n'
     printf 'Add -z to -r to keep paranoia correction and retry indefinitely.\n'
-    printf 'Use -n N to allow skips after N retries without progress in corrected reads.\n'
+    printf 'Use -n N to allow skips after N retries without progress in corrected reads (confirmation required).\n'
     printf 'Without -n, corrected reads retry indefinitely. With -r, -n requires -z.\n'
     printf 'Require both previous manifests, in logs/trial-{a,b}/ or trial-{a,b}/.\n'
     printf 'Compare a-b and the new read against both a and b; preserve the previous FLAC output and logs.\n'
@@ -163,6 +163,13 @@ shift "$((OPTIND - 1))"
 for dependency in cdparanoia flac nice sha256sum diff mkdir mv rm rmdir tee awk eject; do
     command -v "$dependency" >/dev/null 2>&1 || fatal "Required command not found: $dependency"
 done
+
+if [[ -n $retry_limit ]]; then
+    printf 'With -n %s, cdparanoia may skip unreadable sectors. Continue? [y/N] ' "$retry_limit" >&2
+    if ! IFS= read -r answer || [[ $answer != [yY] ]]; then
+        fatal 'Cancelled.'
+    fi
+fi
 
 previous_manifest() {
     local trial=$1 path
