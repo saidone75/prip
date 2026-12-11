@@ -119,7 +119,7 @@ trap 'on_error "$LINENO"' ERR
 trap 'fatal "Interrupted; available files and logs are retained in ${workdir:-the current directory}."' INT TERM HUP
 
 usage() {
-    printf 'Usage: %s -m destination_directory [-r [-z]] [-s speed] [-n retries]\n' "${0##*/}"
+    printf 'Usage: %s -m destination_directory [-r [-z]] [-s speed] [-x tracks] [-n retries]\n' "${0##*/}"
     printf 'Read a CD twice, encode and verify FLAC files, and compare decoded audio.\n'
     printf 'With -r, read the first unused trial (c through z) using -Z in an existing rip directory.\n'
     printf 'Add -z to -r to keep paranoia correction and retry indefinitely.\n'
@@ -129,6 +129,10 @@ usage() {
     printf 'Compare a-b and the new read against both a and b; preserve the previous FLAC output and logs.\n'
     printf 'Use -s 4 to request 4x speed (any positive integer; actual support depends on the drive).\n'
     printf 'Without -s, use the default cdparanoia read speed. Applies to all reads in this invocation.\n'
+    printf 'Use -x 5 or -x 6,7,8 to exclude audio tracks. Without -x, read the whole disc.\n'
+    printf 'Repeat -x to combine exclusions. Use CD track numbers (1 to 99); at least one audio track must remain.\n'
+    printf 'With -x the pregap is omitted and original track numbers are preserved.\n'
+    printf 'With -r -x, compare a-b in full and compare the new read only on the selected tracks.\n'
     printf 'Discard track00 (the first-track pregap) after successful verification.\n'
     printf 'Without -r the destination must be new. Logs are kept under destination/logs.\n'
     printf 'Summary: logs/summary.log; with -r: logs/summary-trial-<letter>.log.\n'
@@ -139,12 +143,18 @@ extra_read=0
 keep_correction=0
 read_speed=
 retry_limit=
-while getopts ':m:s:n:rzh' opt; do
+skip_tracks=
+while getopts ':m:s:n:x:rzh' opt; do
     case $opt in
         m) mainproject=$OPTARG ;;
         r) extra_read=1 ;;
         z) keep_correction=1 ;;
         s) read_speed=$OPTARG ;;
+        x)
+            [[ $OPTARG =~ ^(0?[1-9]|[1-9][0-9])(,(0?[1-9]|[1-9][0-9]))*$ ]] ||
+                fatal 'Use a comma-separated list of track numbers from 1 to 99, e.g. -x 5,6.'
+            skip_tracks=${skip_tracks:+$skip_tracks,}$OPTARG
+            ;;
         n)
             [[ $OPTARG =~ ^[1-9][0-9]*$ ]] || fatal 'Retry limit must be a positive integer.'
             retry_limit=$OPTARG
@@ -169,6 +179,29 @@ if [[ -n $retry_limit ]]; then
     if ! IFS= read -r answer || [[ $answer != [yY] ]]; then
         fatal 'Cancelled.'
     fi
+fi
+
+# An empty span preserves cdparanoia's normal whole-disc batch read.
+spans=("")
+if [[ -n $skip_tracks ]]; then
+    toc=$(LC_ALL=C cdparanoia -Q 2>&1) || fatal "Could not read CD track list: $toc"
+    track_list=$(awk '/Table of contents/ { audio=1 }
+        audio && $1 == "TOTAL" { exit }
+        audio && $1 ~ /^[0-9]+[.]$/ { print $1+0 }' <<< "$toc")
+    [[ -n $track_list ]] || fatal 'No audio tracks found in CD track list.'
+    IFS=, read -ra exclusions <<< "$skip_tracks"
+    declare -A omitted=()
+    for number in "${exclusions[@]}"; do
+        number=$((10#$number))
+        [[ $'\n'$track_list$'\n' == *$'\n'"$number"$'\n'* ]] ||
+            fatal "Track $number is not in the CD audio track list."
+        omitted[$number]=1
+    done
+    spans=()
+    while IFS= read -r number; do
+        if [[ ! ${omitted[$number]+present} ]]; then spans+=("$number"); fi
+    done <<< "$track_list"
+    ((${#spans[@]} > 0)) || fatal 'All audio tracks were excluded.'
 fi
 
 previous_manifest() {
@@ -240,25 +273,30 @@ for trial in "${trials[@]}"; do
     stage="reading $trial"
     read_started=$SECONDS
     printf '\n%s: reading started\n' "$trial" >> "$summary"
-    {
-        printf '%s reader command: LC_ALL=C' "$trial"
-        printf ' %q' "${reader[@]}"
-        printf '\n'
-    } >> "$summary"
+    for span in "${spans[@]}"; do
+        command=("${reader[@]}")
+        if [[ -n $span ]]; then command+=("$span"); fi
+        {
+            printf '%s reader command: LC_ALL=C' "$trial"
+            printf ' %q' "${command[@]}"
+            printf '\n'
+        } >> "$summary"
 
-    # Additional reads disable paranoia unless -z was requested.
-    printf '[INFO] Command: LC_ALL=C'
-    printf ' %q' "${reader[@]}"
-    printf '\n'
-    (cd -- "$trial" && LC_ALL=C "${reader[@]}") 2>&1 |
-        tee "logs/$trial/cdparanoia.log" |
-        awk -v trial="$trial" '
-            /^outputting to / {
-                track = substr($0, length("outputting to ") + 1)
-                printf "[INFO] Reading %s: %s\n", trial, track
-                fflush()
-            }
-        '
+        # Additional reads disable paranoia unless -z was requested.
+        printf '[INFO] Command: LC_ALL=C'
+        printf ' %q' "${command[@]}"
+        printf '\n'
+        (cd -- "$trial" && LC_ALL=C "${command[@]}") 2>&1 |
+            tee -a "logs/$trial/cdparanoia.log" |
+            awk -v trial="$trial" '
+                /^outputting to / {
+                    track = substr($0, length("outputting to ") + 1)
+                    printf "[INFO] Reading %s: %s\n", trial, track
+                    fflush()
+                }
+            '
+
+    done
 
     printf '%s: read completed in %s seconds\n' "$trial" "$((SECONDS - read_started))" >> "$summary"
     stage="encoding and verifying $trial"
@@ -297,6 +335,17 @@ for pair in "${pairs[@]}"; do
     case $left in trial-a) left_manifest=$manifest_a ;; trial-b) left_manifest=$manifest_b ;; esac
     case $right in trial-b) right_manifest=$manifest_b ;; *) right_manifest=$right/audio.sha256 ;; esac
     printf '\nDecoded audio checksums (%s vs %s)\n' "$left" "$right" >> "$summary"
+    if [[ -n $skip_tracks && $right != trial-b ]]; then
+        filtered_manifest="$right/$left.selected.sha256"
+        awk -v selected="${spans[*]}" '
+            BEGIN { n=split(selected, numbers, " "); for (i=1;i<=n;i++) keep[numbers[i]]=1 }
+            $2 ~ /^track[0-9]+([.]cdda)?[.]wav$/ {
+                number=$2; sub(/^track/, "", number); sub(/[.].*$/, "", number)
+                if ((number+0) in keep) print
+            }
+        ' "$left_manifest" > "$filtered_manifest"
+        left_manifest=$filtered_manifest
+    fi
     if diff -u -- "$left_manifest" "$right_manifest" >> "$summary" 2>&1; then
         printf 'All checksums match.\n' >> "$summary"
     else
@@ -338,6 +387,9 @@ for trial in "${trials[@]}"; do
     if [[ $trial != trial-a ]]; then
         rm -- "$trial/flac"/*.flac
         rmdir -- "$trial/flac"
+    fi
+    if [[ -n $skip_tracks && $extra_read == 1 ]]; then
+        rm -- "$trial"/trial-{a,b}.selected.sha256
     fi
     rmdir -- "$trial"
 done
